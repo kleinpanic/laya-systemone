@@ -116,3 +116,25 @@ Result, 2026-12-25: the rule picked a = 0.7. Benchmark 84.59 (mark 1 met), boolq
 missed by 0.3). Tool 130/151, none 142/149, confident wrong 7, banking77 337/360, `real` 270/304 (mark 4 met, for the first time). No round met
 all four marks. This model is chosen for use because it is the best on our own tasks; the marks were not moved. Its weak points are longer
 reading questions and several-step logic.
+
+## What was wrong with these rounds, written 2026-12-25 after the release
+
+- Seven of the eight benchmark datasets were trained on (their train splits). The mean mostly measures that.
+- About seven models were compared on the same tests, and the last rows were aimed at a failure seen in our own `real` set.
+- `r16` was released without the check on fresh rows that this file asks for.
+- Calibration rows came from the same kinds of question as the training rows, so nothing in training rewarded unseen kinds.
+
+## Clean round (r17), written 2026-12-25 before its training
+
+**Banned from training:** all System One Bench sources and close copies of them, the seven exam datasets, the sources of the Decision
+Index, and rows made after reading a test result. **Development set:** whole source datasets that are not trained on; every choice is made
+there. **Final test:** other datasets and tools, built by someone who does not train, hashed, and opened once for one chosen model.
+
+Accuracy is averaged per dataset, then over datasets. Intervals are 95%, from a paired bootstrap over datasets and then rows.
+
+1. General: at least 2.0 points above the untrained base, with the interval above 0.
+2. Tools: the interval of the difference to the base is above 0.
+3. Tools: the lower end of the difference to r16 is above -3.0 points.
+4. Mean log loss on the final test is not higher than the base's.
+
+All four are needed to replace r16. The benchmark, the old exam and our own sets are reported afterwards and decide nothing.
