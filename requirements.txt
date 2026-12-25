@@ -1,0 +1,11 @@
+# Training ran on Python 3.12 with these versions.
+laya==0.6.0
+torch==2.15.0
+transformers==5.22.2
+safetensors==0.8.0
+huggingface-hub==2.4.0
+tokenizers==0.23.3
+numpy==2.5.4
+accelerate==1.15.0
+pillow
+torchvision
