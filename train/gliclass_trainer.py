@@ -1,10 +1,14 @@
 """Fine-tune a GLiClass checkpoint on typed decision rows (state, questions, gold). One GPU.
 
-    python gliclass_trainer.py --model START --train train.jsonl --cal cal.jsonl --out OUT --seconds 6000
+    python gliclass_trainer.py --model START --train train.jsonl --dev dev.jsonl --out OUT --seconds 6000
 
 The loss is cross-entropy against the gold probabilities over the options of each question. Option order is shuffled,
-except for scores. It trains until the time is used up or the passes are done, then fits one temperature per question
-type on the calibration rows. The learning rate follows the time used, so a run always ends at the low rate.
+except for scores. It trains until the time is used up or the passes are done. The learning rate follows the time used, so
+a run always ends at the low rate.
+
+The development rows come from source datasets that are not in the training rows, so they measure skill on unseen tasks.
+At several points of the run the weights, and mixes of them with the starting weights, answer the development rows. The
+mix with the best mean over families is kept, or one within TIE of it that has more of the starting weights.
 """
 
 import argparse
@@ -15,6 +19,7 @@ import time
 from pathlib import Path
 
 import torch
+from choice import chosen
 from gliclass import GLiClassModel, ZeroShotClassificationPipeline
 from gliclass_rows import options, plain, state_text
 
@@ -91,14 +96,6 @@ def answers(model, pipe, data, chars):
     return [found[n] for n in range(len(data))]
 
 
-def quality(data, found):
-    right = {}
-    for item, row in zip(data, found, strict=True):
-        right.setdefault(item["family"], []).append(int(row.argmax()) == item["label"])
-    families = {f: round(sum(v) / len(v), 4) for f, v in sorted(right.items())}
-    return {"family_mean": round(sum(families.values()) / len(families), 4), "families": families}
-
-
 def temperatures(data, found):
     grid = [0.4 * 1.03**i for i in range(80)]
     out = {}
@@ -109,9 +106,72 @@ def temperatures(data, found):
     return out
 
 
+class Choice:
+    """Answers the development rows with mixes of trained and starting weights, and says which mix to keep."""
+
+    def __init__(self, model, pipe, data, chars, shares, folder):
+        self.model, self.pipe, self.data, self.chars, self.shares = model, pipe, data, chars, shares
+        self.start, self.table, self.trained, self.folder = self.weights(), [], {}, folder
+        self.look(0.0, [0.0])
+
+    def weights(self):
+        return {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+
+    @torch.no_grad()
+    def load(self, weights):
+        own = self.model.state_dict()
+        for k, v in weights.items():
+            own[k].copy_(v)
+
+    def mix(self, done, share):
+        new = self.trained[done]
+        return {k: self.start[k].lerp(v, share) if v.is_floating_point() else v for k, v in new.items()}
+
+    def look(self, done, shares=None):
+        done, begin = round(done, 2), time.time()
+        now = self.trained[done] = self.weights()
+        for share in shares or self.shares:
+            self.load(self.mix(done, share))
+            found = answers(self.model, self.pipe, self.data, self.chars)
+            fitted, families = temperatures(self.data, found), {}
+            for x, r in zip(self.data, found, strict=True):
+                loss = -torch.log_softmax(r / fitted[x["type"]], -1)[x["label"]].item()
+                families.setdefault(x["family"], []).append((int(r.argmax()) == x["label"], loss))
+            mean = {f: [sum(c) / len(v) for c in zip(*v, strict=True)] for f, v in families.items()}
+            tools = [m[0] for f, m in mean.items() if f.startswith("tool_")]
+            general = [m[0] for f, m in mean.items() if not f.startswith("tool_")]
+            entry = {"done": done, "share": share, "general": sum(general) / len(general)}
+            entry["tools"] = sum(tools) / len(tools) if tools else entry["general"]
+            entry["score"] = 0.75 * entry["general"] + 0.25 * entry["tools"]
+            entry["log_loss"] = sum(m[1] for m in mean.values()) / len(mean)
+            entry |= {"temperatures": fitted, "families": {f: round(m[0], 4) for f, m in mean.items()}}
+            self.table.append(entry)
+            print(
+                "dev",
+                done,
+                share,
+                *(f"{k} {entry[k]:.4f}" for k in ("general", "tools", "score", "log_loss")),
+                flush=True,
+            )
+        self.load(now)
+        print(f"dev look took {time.time() - begin:.0f} s", flush=True)
+
+    def save(self):
+        """Store the mix to keep so far."""
+        kept = chosen(self.table)
+        now = self.weights()
+        self.load(self.mix(kept["done"], kept["share"]))
+        kind = next(self.model.parameters()).dtype
+        self.model.to(torch.bfloat16).save_pretrained(str(self.folder))
+        self.model.to(kind)
+        self.pipe.tokenizer.save_pretrained(str(self.folder))
+        self.load(now)
+        return kept
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for name in ("model", "train", "cal", "out"):
+    for name in ("model", "train", "dev", "out"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--seconds", type=int, required=True, help="training time, without the final scoring")
     parser.add_argument("--passes", type=int, default=3)
@@ -120,6 +180,10 @@ def main():
     parser.add_argument("--batch-chars", type=int, default=60000, help="characters per micro-batch after padding")
     parser.add_argument("--accumulate", type=int, default=1)
     parser.add_argument("--max-chars", type=int, default=9000)
+    parser.add_argument("--looks", type=int, default=4, help="times the development rows are answered")
+    parser.add_argument(
+        "--shares", type=float, nargs="+", default=[0.2, 0.4, 0.7, 1.0], help="trained share of each mix"
+    )
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     args.out.mkdir(parents=True)
@@ -136,21 +200,41 @@ def main():
         progress_bar=False,
     ).pipe
     model.train()
-    data, cal = list(items(read(args.train), args.max_chars)), list(items(read(args.cal), args.max_chars))
-    before = quality(cal, answers(model, pipe, cal, args.batch_chars))
-    print("before", json.dumps(before), flush=True)
+    data, dev = list(items(read(args.train), args.max_chars)), list(items(read(args.dev), args.max_chars))
+    shared = {x["family"] for x in data} & {x["family"] for x in dev}
+    assert not shared, f"families in both files: {sorted(shared)[:5]}"
+    choice = Choice(model, pipe, dev, args.batch_chars, args.shares, args.out)
     encoder = {id(p) for p in model.model.encoder_model.parameters()}
     groups = [
         {"params": [p for p in model.parameters() if p.requires_grad and id(p) in encoder], "lr": args.lr},
         {"params": [p for p in model.parameters() if p.requires_grad and id(p) not in encoder], "lr": args.head_lr},
     ]
     optimizer = torch.optim.AdamW(groups, weight_decay=0.01, fused=True)
-    start, step, seen, losses, done = time.time(), 0, 0, [], 0.0
+    start, step, seen, losses, looks = time.time(), 0, 0, [], 0
     plan = [g for _ in range(args.passes) for g in batches(data, args.batch_chars, rng)]
     heaviest = max(
         plan, key=lambda g: len(g) * max(x["size"] for x in g)
     )  # first, so that too little memory shows at once
     plan.insert(0, heaviest)
+
+    def record(finished, seconds):
+        """Save the mix to keep so far with its receipt, so that a later failure cannot lose the run."""
+        kept = choice.save()
+        receipt = {
+            "finished": finished,
+            "seconds": round(seconds),
+            "steps": step,
+            "questions_seen": seen,
+            "questions": len(data),
+            "temperatures": kept["temperatures"],
+            "kept": {k: kept[k] for k in ("done", "share", "general", "tools", "score", "log_loss")},
+            "dev": choice.table,
+            "settings": {k: str(v) for k, v in vars(args).items()},
+            "peak_mib": torch.cuda.max_memory_allocated() // 2**20,
+        }
+        (args.out / "decision.json").write_text(json.dumps(receipt, indent=1))
+        return kept
+
     for n, group in enumerate(plan):
         done = max((time.time() - start) / args.seconds, n / len(plan))
         if done >= 1:
@@ -172,6 +256,11 @@ def main():
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             step += 1
+            if done * args.looks >= looks + 1:
+                looks, paused = looks + 1, time.time()
+                choice.look(done)
+                record(False, paused - start)
+                start += time.time() - paused  # answering the development rows is not training time
             if step % 100 == 0:
                 mean = sum(losses[-300:]) / len(losses[-300:])
                 print(
@@ -179,23 +268,10 @@ def main():
                     flush=True,
                 )
     seconds = time.time() - start
-    found = answers(model, pipe, cal, args.batch_chars)
-    after, fitted = quality(cal, found), temperatures(cal, found)
-    print("after", json.dumps(after), "temperatures", fitted, flush=True)
-    model.to(torch.bfloat16).save_pretrained(str(args.out))
-    pipe.tokenizer.save_pretrained(str(args.out))
-    receipt = {
-        "seconds": round(seconds),
-        "steps": step,
-        "questions_seen": seen,
-        "questions": len(data),
-        "before": before,
-        "after": after,
-        "temperatures": fitted,
-        "settings": {k: str(v) for k, v in vars(args).items()},
-        "peak_mib": torch.cuda.max_memory_allocated() // 2**20,
-    }
-    (args.out / "decision.json").write_text(json.dumps(receipt, indent=1))
+    if looks < args.looks:
+        choice.look(1.0)
+    kept = record(True, seconds)
+    print("kept", kept["done"], kept["share"], round(kept["score"], 4), flush=True)
 
 
 if __name__ == "__main__":

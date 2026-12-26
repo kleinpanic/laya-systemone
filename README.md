@@ -11,12 +11,23 @@ It does not write text.
 
 > **Correction, 2026-12-25.** The first version of this page put a win over Clef on System One Bench in front. That was misleading.
 > This model trained on the public train splits of seven of the eight datasets the benchmark is made from, and it was picked from
-> about seven candidates that were compared on the same tests. **It is not shown to be better than Clef, and on question types it
-> did not train on it scores below its own untrained base.** A new round without any benchmark source is being prepared.
+> about seven candidates that were compared on the same tests. **It is not shown to be better than Clef, and it is not shown to be a better general model than its own untrained base.**
+> What did hold up on fresh questions is picking tools. A clean retraining (r17) failed its final test and was not released.
 
 ## Results
 
-**Question types it never trained on.** Accuracy in percent:
+**A sealed final test, opened once on 2026-12-25.** 7,800 questions that no training or choice had used: 33 general families and 3 tool families.
+
+| | Base model, untrained | **This model** | Difference, 95% interval |
+|---|---|---|---|
+| General questions, accuracy | **64.1** | 62.7 | -1.4 (-3.6 to +0.6) |
+| Tool questions, accuracy | 91.4 | **94.2** | **+2.8 (+1.2 to +4.6)** |
+| Log loss over all rows, lower is better | **0.80** | 0.96 | |
+
+So use it for choosing tools. For other questions the untrained base did slightly better here, within the noise, and its probabilities were more
+reliable once temperatures were fitted. The test was built to judge r17; these numbers for this model were read from the same run.
+
+**Older tests with question types it never trained on.** Accuracy in percent:
 
 | Test | Base model, untrained | **This model** | Clef |
 |---|---|---|---|

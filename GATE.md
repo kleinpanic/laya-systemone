@@ -138,3 +138,61 @@ Accuracy is averaged per dataset, then over datasets. Intervals are 95%, from a 
 4. Mean log loss on the final test is not higher than the base's.
 
 All four are needed to replace r16. The benchmark, the old exam and our own sets are reported afterwards and decide nothing.
+
+The final test was built and hashed on 2026-12-25, before training: 7,800 rows, 33 general families of 200 and 3 tool families of 400, SHA-256
+`5fbfd428e242b0a4767910b55937907ce4665a87bd1a2a9cdad7f5d01ad076a7`. The person who trains has not seen its rows or the names of its datasets.
+
+In the final test the untrained model answers with temperatures fitted on the same development rows, so that mark 4 compares two fitted
+models. This was fixed on 2026-12-25 during training, before a model was chosen.
+
+**How the model is chosen (development rows only).** One training run. At four points of the run the development rows are answered with
+0.2, 0.4, 0.7 and 1.0 of the trained weights mixed with the untrained ones. Score: 75% mean accuracy over the general sources, 25% over the tool
+families. Entries with a higher log loss than the untrained model are out. Of those within 0.5 points of the best, the one with the smallest
+trained share is kept. The untrained model is one of the entries, so the rule can also say that training did not help.
+
+## Enforced by code since 2026-12-25
+
+`gate.py` runs these rules. Each step is written once to `ledger/ROUND.json`, chained by hash and committed. A step refuses to run when the one
+before it is missing.
+
+| Step | Refuses |
+|---|---|
+| `seal` | a final test that another round already used |
+| `train` | rows that overlap the final test or an old test, and development families that are also in training |
+| `permit` | renting a machine for rows that were not checked |
+| `choose` | any model other than the one the development rule picks |
+| `open` | the final test for any other model, or for a second one |
+| `verdict` | a second scoring, a changed test, other marks |
+| `release` | weights without a passing verdict for exactly those bytes |
+
+The Manager on the serving machine also refuses a new checkpoint without this receipt. Limits: someone who can edit both repositories can still
+remove the gate, but git shows it. The check compares texts, so it cannot see that two differently worded datasets have the same origin.
+For r17 the gate was added after its training had started. Its rows were checked against the final test before the machine was rented, and
+passed the gate unchanged.
+
+### Result of the clean round (r17), 2026-12-25: failed, all four marks
+
+The development rule kept the half-way point with 70% trained weights. The final test was opened once for that model. The first scoring run
+stopped because it could not write its answers; it was repeated with the same three models, before any score was seen.
+
+| Mark | Needed | Result | |
+|---|---|---|---|
+| 1 General, against the base | +2.0, interval above 0 | -0.1 (-1.7 to +1.5): 64.0 against 64.1 | missed |
+| 2 Tools, against the base | interval above 0 | +0.9 (-1.0 to +2.9): 92.3 against 91.4 | missed |
+| 3 Tools, against r16 | lower end above -3.0 | -1.9 (-3.2 to -0.7): 92.3 against 94.2 | missed |
+| 4 Log loss, not above the base | at most 0.8013 | 0.8055 | missed |
+
+r17 is not released and r16 is not replaced. Read from the same run, and deciding nothing: r16 against the base is +2.8 (+1.2 to +4.6) on tools
+and -1.4 (-3.6 to +0.6) on general questions.
+
+What it shows:
+
+- **The development set promised too much.** It showed +1.6 on general questions and +15.5 on tools. A likely reason: its general rows come from the
+  same two task collections as the training rows, in the same wording, and its tool rows are made by the same code. Holding out whole datasets
+  was not enough; the style should be held out too.
+- About 200,000 rows from 427 kinds of question did not make this base a better general model. General accuracy on development rows stopped
+  rising half-way, so more time on the same data is not expected to help.
+- Clef was not run on this test. No statement about Clef follows from it.
+
+This final test is used up. Another round needs a new one, and a development set from other collections than the training rows.
+The ledger of each round stays in the working repository, because it names local paths.

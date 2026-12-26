@@ -22,9 +22,11 @@ uv pip install --python .venv/bin/python gliclass==0.1.22 torch==2.15.0 transfor
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tee "$logs/gpu.txt"
 sha256sum models/start/model.safetensors | tee "$logs/base-sha256.txt"
 out=out/$round/typed-decisions-s0-ft
-chars=60000
-until .venv/bin/python code/gliclass_trainer.py --model models/start --train "$data/train.jsonl" --cal "$data/cal.jsonl" \
-  --out "$out" --seconds "$allowed" --batch-chars "$chars" --accumulate $((60000 / chars)) >"$logs/train-$chars.log" 2>&1; do
+chars=60000 begun=$SECONDS  # a second try gets only the time that is left
+until .venv/bin/python code/gliclass_trainer.py --model models/start --train "$data/train.jsonl" --dev "$data/dev.jsonl" \
+  --out "$out" --passes 1 --seconds "$((allowed - SECONDS + begun))" --batch-chars "$chars" --accumulate $((60000 / chars)) >"$logs/train-$chars.log" 2>&1; do
+  [ -s "$out/decision.json" ] && { echo "stopped early, keeping the last saved choice" | tee "$logs/partial.txt"; break; }
+  ((allowed - SECONDS + begun > 1800)) || exit 1
   grep -q OutOfMemory "$logs/train-$chars.log" && ((chars > 20000)) || exit 1
   rm -rf "$out"
   chars=$((chars / 2))
